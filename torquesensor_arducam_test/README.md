@@ -11,6 +11,8 @@ no DCE, reaction wheels, Maxon motor or IMU, and nothing from the PayloadSoftwar
 | `test_arducam.py` | Records an N second black-and-white 960x540 24 fps H.264 clip with frame timestamps and checks the output. |
 | `test_both.py` | **Simultaneous capture.** Runs both at the same time (20 s by default), logs the run, keeps the two streams in separate files on one shared clock, and validates the result. See [Simultaneous capture](#simultaneous-capture-20-s). |
 | `validate_run.py` | Checks a results folder against the pass criteria (10 Hz, gaps, tare noise, reference torque tolerance, camera 960x540 / 24 fps / duration, both streams overlap). See [Validate](#validate-a-run). |
+| `verify_run.py` | Recomputes stream-file SHA-256 hashes and checks a copied results folder. |
+| `tap_event.py` | Finds the largest torque step/spike and correlates it with the nearest camera frame. |
 
 The sensor and camera tests default to 10 seconds and `test_both.py` to 20.
 All write to `results/` inside this folder (ignored by git).
@@ -126,6 +128,7 @@ as in a real experiment. Run it on the payload Pi itself.
    | `run.log` | Timestamped log of the whole run for both streams: Pi model/RAM, config check, camera launch, 1 Hz sensor readings, exit codes, results |
    | `run_info.json` | Stream manifest, shared clock zero, camera command, sensor config used, Pi details, power flags |
    | `validation.txt` | The PASS/FAIL report |
+   | `checksums.sha256` | SHA-256 hashes of the four stream files; verify after copying the folder |
    | `bota_config_used.json`, `camera_stderr.log` | Exact sensor config and the camera tool's log |
 
 **What the run checks** (against the verification procedure):
@@ -138,6 +141,9 @@ as in a real experiment. Run it on the payload Pi itself.
 | Distinct, not merged | Separate files with their own stream ids (`TORQUE`, `CAMERA`) in `run_info.json` |
 | Dropped data, drift, interface errors | Sensor rate, gaps over 200 ms, invalid frames and failed reads; missing camera frames and frame rate; sensor-clock vs Pi-clock drift (50 ms allowed, `validate_run.py --drift-tol-ms`); camera exit code and log; Pi under-voltage/throttling flags |
 | Consistent timestamps | Both streams carry UTC, Pi monotonic time and `met_s`, seconds since camera launch (the shared MET zero). Camera frames are placed on it from when the video file first has data, so they are good to roughly tens of ms; the camera's own timestamps alone are on its own clock. |
+| File integrity (DAQ step 6) | `checksums.sha256` covers `torque_sensor.csv`, `camera.h264`, `camera_pts.txt` and `camera_frames.csv`. Run `python3 verify_run.py results/both_<time>` after copying the folder; it exits 1 if a file is missing or changed. |
+| Format (DAQ step 7) | `validate_run.py` checks the exact sensor CSV header and numeric rows, H.264 Annex-B start code/SPS/PPS/960x540 dimensions, and the camera PTS v2 header. |
+| Tap correlation (Torque step 8 / PAY-8) | `tap_event.py results/both_<time>` finds the largest change from a trailing 1 s median on any force/torque axis, then checks the nearest camera frame is within 100 ms. Use `--threshold-ms N` to change the limit. Frame placement is good to roughly tens of ms. |
 
 Not automated: confirming the payload Pi is a separate unit from the main OBC is
 a physical check, and the Pi 4B memory spec number has to come from the
@@ -156,6 +162,8 @@ python3 test_both.py -d 500                                   # full-length 500 
 python3 validate_run.py results/both_<time> --unloaded        # tare offset and 3-sigma noise
 python3 test_both.py -d 30                                    # hold a reference load for the whole run
 python3 validate_run.py results/both_<time> --reference 0.00756 --axis tz --direction CW
+python3 verify_run.py results/both_<time>                      # after copying a run folder
+python3 tap_event.py results/both_<time> --threshold-ms 100    # torque/camera tap correlation
 ```
 
 `--reference` prints a row for the torque test table (applied, reported, error,

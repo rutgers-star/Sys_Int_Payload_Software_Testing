@@ -13,6 +13,7 @@ results folder with the two streams kept in separate, identifiable files:
   run.log              timestamped log of both streams and the run
   run_info.json        stream manifest, shared clock zero, Pi details
   validation.txt       PASS/FAIL report from validate_run.py
+  checksums.sha256     SHA-256 hashes for the four stream files
 
 Both streams carry UTC time, the Pi monotonic clock and met_s: seconds since
 camera launch, the shared mission elapsed time (MET) zero. Camera frames are
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import logging
@@ -48,6 +50,25 @@ from test_torque_sensor import (
 
 STREAM_TORQUE = "TORQUE"
 STREAM_CAMERA = "CAMERA"
+STREAM_FILES = ("torque_sensor.csv", "camera.h264", "camera_pts.txt", "camera_frames.csv")
+
+
+def write_checksums(folder: Path) -> tuple[Path, list[str]]:
+    """Write SHA-256 checksums for each stream file in stable order."""
+    manifest = folder / "checksums.sha256"
+    missing = []
+    with manifest.open("w", newline="\n") as out:
+        for name in STREAM_FILES:
+            path = folder / name
+            if not path.is_file():
+                missing.append(name)
+                continue
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            out.write(f"{digest.hexdigest()}  {name}\n")
+    return manifest, missing
 
 
 def setup_logging(path: Path) -> logging.Logger:
@@ -262,6 +283,12 @@ def main() -> int:
             min_mem_gb=args.min_mem_gb))
     print(buf.getvalue())
     (out_dir / "validation.txt").write_text(buf.getvalue())
+
+    checksum_path, missing_checksums = write_checksums(out_dir)
+    log.info("Wrote stream checksums to %s", checksum_path.name)
+    if missing_checksums:
+        log.warning("No checksum written for missing stream file(s): %s",
+                    ", ".join(missing_checksums))
 
     verdict = sensor_ok and cam_ok and rc == 0
     log.info("Overall: %s. Output folder: %s", "PASS" if verdict else "FAIL", out_dir)

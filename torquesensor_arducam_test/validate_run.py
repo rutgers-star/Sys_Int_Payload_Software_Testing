@@ -29,11 +29,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import mmap
 import json
 import math
 import statistics
 import sys
 from pathlib import Path
+
+from test_torque_sensor import CSV_HEADER
 
 DEFAULT_DRIFT_TOL_MS = 50.0   # allowed sensor-clock vs Pi-clock drift over a run (half a 10 Hz sample)
 MIN_RATE_HZ = 10.0
@@ -44,6 +47,221 @@ NOISE_3SIGMA_NM = 0.00014
 REL_TOL = 0.05
 MIN_FPS = 24.0
 AXES = ("tx", "ty", "tz")
+
+
+class _BitReader:
+    """Read unsigned/signed Exp-Golomb values from an H.264 RBSP."""
+
+    def __init__(self, data: bytes):
+        self.data = data
+        self.bit = 0
+
+    def read(self, count: int = 1) -> int:
+        if count < 0 or self.bit + count > len(self.data) * 8:
+            raise ValueError("truncated SPS")
+        value = 0
+        for _ in range(count):
+            value = (value << 1) | ((self.data[self.bit // 8] >> (7 - self.bit % 8)) & 1)
+            self.bit += 1
+        return value
+
+    def ue(self) -> int:
+        zeros = 0
+        while self.read() == 0:
+            zeros += 1
+            if zeros > 31:
+                raise ValueError("invalid Exp-Golomb value")
+        return (1 << zeros) - 1 + (self.read(zeros) if zeros else 0)
+
+    def se(self) -> int:
+        value = self.ue()
+        return (value + 1) // 2 if value & 1 else -(value // 2)
+
+
+def _iter_annexb_nals(data):
+    """Yield Annex-B NAL units without copying the entire video into memory."""
+    current: tuple[int, int] | None = None
+    pos = 0
+    while True:
+        found = data.find(b"\x00\x00\x01", pos)
+        if found < 0:
+            break
+        start = found - 1 if found > 0 and data[found - 1] == 0 else found
+        prefix = 4 if data[start:start + 4] == b"\x00\x00\x00\x01" else 3
+        if current is not None and current[0] != start:
+            begin = current[0] + current[1]
+            if begin < start:
+                yield data[begin:start]
+        current = (start, prefix)
+        pos = found + 3
+    if current is not None:
+        begin = current[0] + current[1]
+        if begin < len(data):
+            yield data[begin:]
+
+
+def _annexb_nals(data: bytes) -> list[bytes]:
+    """Compatibility helper used by the hardware-free tests."""
+    return list(_iter_annexb_nals(data))
+
+
+def _sps_resolution(nal: bytes) -> tuple[int, int]:
+    """Return display width/height parsed from an SPS NAL unit."""
+    if not nal or nal[0] & 0x1F != 7:
+        raise ValueError("not an SPS NAL unit")
+    # Remove emulation-prevention bytes to recover the RBSP.
+    rbsp = bytearray()
+    zeros = 0
+    for byte in nal[1:]:
+        if zeros >= 2 and byte == 3:
+            zeros = 0
+            continue
+        rbsp.append(byte)
+        zeros = zeros + 1 if byte == 0 else 0
+    bits = _BitReader(bytes(rbsp))
+    profile = bits.read(8)
+    bits.read(8)  # constraint flags and reserved bits
+    bits.read(8)  # level_idc
+    bits.ue()     # seq_parameter_set_id
+    chroma = 1
+    separate_colour_plane = 0
+    if profile in {100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135}:
+        chroma = bits.ue()
+        if chroma == 3:
+            separate_colour_plane = bits.read()
+        bits.ue()  # bit_depth_luma_minus8
+        bits.ue()  # bit_depth_chroma_minus8
+        bits.read()  # qpprime_y_zero_transform_bypass_flag
+        if bits.read():  # seq_scaling_matrix_present_flag
+            for i in range(8 if chroma != 3 else 12):
+                if bits.read():
+                    size = 16 if i < 6 else 64
+                    last = next_scale = 8
+                    for _ in range(size):
+                        if next_scale:
+                            next_scale = (last + bits.se() + 256) % 256
+                        last = next_scale or last
+    bits.ue()  # log2_max_frame_num_minus4
+    pic_order = bits.ue()
+    if pic_order == 0:
+        bits.ue()
+    elif pic_order == 1:
+        bits.read()
+        bits.se()
+        bits.se()
+        for _ in range(bits.ue()):
+            bits.se()
+    bits.ue()  # max_num_ref_frames
+    bits.read()  # gaps_in_frame_num_value_allowed_flag
+    width_mbs = bits.ue() + 1
+    height_map_units = bits.ue() + 1
+    frame_mbs_only = bits.read()
+    if not frame_mbs_only:
+        bits.read()  # mb_adaptive_frame_field_flag
+    bits.read()  # direct_8x8_inference_flag
+    crop = [0, 0, 0, 0]
+    if bits.read():
+        crop = [bits.ue() for _ in range(4)]
+    width = width_mbs * 16
+    height = (2 - frame_mbs_only) * height_map_units * 16
+    chroma_array = 0 if separate_colour_plane else chroma
+    sub_width, sub_height = {0: (1, 1), 1: (2, 2), 2: (2, 1), 3: (1, 1)}[chroma_array]
+    crop_x = 1 if chroma_array == 0 else sub_width
+    crop_y = (2 - frame_mbs_only) * (1 if chroma_array == 0 else sub_height)
+    return width - (crop[0] + crop[1]) * crop_x, height - (crop[2] + crop[3]) * crop_y
+
+
+def check_data_format(r: Results, folder: Path, require_torque: bool = True,
+                      require_camera: bool = True) -> bool:
+    """Check the acquisition files' CSV, Annex-B H.264 and PTS formats."""
+    print("\nDAQ format checks (procedure step 7)")
+    ok = True
+    csv_path = folder / "torque_sensor.csv"
+    csv_valid = False
+    if not csv_path.is_file():
+        if require_torque:
+            ok = r.check(False, "torque_sensor.csv is present") and ok
+        else:
+            r.info("torque CSV format", "not applicable; no torque stream in this folder")
+    else:
+        try:
+            with csv_path.open(newline="", encoding="utf-8") as source:
+                rows = csv.reader(source)
+                header = next(rows, None)
+                header_ok = header == CSV_HEADER
+                ok = r.check(header_ok, "torque_sensor.csv header matches CSV_HEADER exactly",
+                             f"{len(header) if header is not None else 0} columns") and ok
+                row_count_ok = True
+                numeric_ok = True
+                data_count = 0
+                for row in rows:
+                    data_count += 1
+                    if len(row) != len(CSV_HEADER):
+                        row_count_ok = False
+                        continue
+                    for index, value in enumerate(row):
+                        if index == 0:  # utc_time
+                            continue
+                        try:
+                            if not math.isfinite(float(value)):
+                                numeric_ok = False
+                        except ValueError:
+                            numeric_ok = False
+                row_count_ok = row_count_ok and data_count > 0
+            ok = r.check(row_count_ok, "every torque CSV row has the header column count") and ok
+            ok = r.check(numeric_ok, "torque CSV numeric fields are parseable") and ok
+            csv_valid = header_ok and row_count_ok and numeric_ok
+        except (OSError, UnicodeError, csv.Error, StopIteration) as exc:
+            ok = r.check(False, "torque_sensor.csv is readable", str(exc)) and ok
+
+    video_path = folder / "camera.h264"
+    try:
+        starts_correctly = False
+        has_parameter_sets = False
+        resolution_ok = False
+        detail = "SPS missing or invalid"
+        types: set[int] = set()
+        if video_path.stat().st_size:
+            with video_path.open("rb") as video:
+                starts_correctly = video.read(4) == b"\x00\x00\x00\x01"
+                video.seek(0)
+                with mmap.mmap(video.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    for nal in _iter_annexb_nals(data):
+                        if not nal:
+                            continue
+                        nal_type = nal[0] & 0x1F
+                        types.add(nal_type)
+                        if nal_type == 7 and not resolution_ok:
+                            try:
+                                width, height = _sps_resolution(nal)
+                                resolution_ok = (width, height) == (960, 540)
+                                detail = f"{width}x{height}"
+                            except (ValueError, IndexError, KeyError) as exc:
+                                detail = f"invalid SPS: {exc}"
+                        if 7 in types and 8 in types:
+                            has_parameter_sets = True
+                            break
+        ok = r.check(starts_correctly, "camera.h264 starts with a 4-byte Annex-B start code") and ok
+        ok = r.check(has_parameter_sets, "camera.h264 contains SPS and PPS NAL units",
+                     f"NAL types: {sorted(types)}") and ok
+        ok = r.check(resolution_ok, "camera.h264 SPS resolution is 960x540", detail) and ok
+    except OSError as exc:
+        if require_camera:
+            ok = r.check(False, "camera.h264 is readable", str(exc)) and ok
+        else:
+            r.info("H.264 format", "not applicable; no camera stream in this folder")
+
+    pts_path = folder / "camera_pts.txt"
+    try:
+        with pts_path.open(encoding="utf-8") as source:
+            pts_header_ok = source.readline().rstrip("\r\n") == "# timecode format v2"
+        ok = r.check(pts_header_ok, "camera_pts.txt starts with the v2 timecode header") and ok
+    except (OSError, UnicodeError) as exc:
+        if require_camera:
+            ok = r.check(False, "camera_pts.txt is readable", str(exc)) and ok
+        else:
+            r.info("camera PTS format", "not applicable; no camera stream in this folder")
+    return csv_valid
 
 
 class Results:
@@ -330,8 +548,14 @@ def validate(folder: Path, args: argparse.Namespace) -> int:
 
     r = Results()
     print(f"Validating {folder}")
+    streams = run_info.get("streams", {})
+    expects_both = (folder.name.startswith("both_") or
+                    ("TORQUE" in streams and "CAMERA" in streams))
+    expects_camera = expects_both or (folder / "camera.h264").exists() or (folder / "camera_pts.txt").exists()
+    expects_torque = expects_both or csv_path.exists()
+    csv_format_ok = check_data_format(r, folder, expects_torque, expects_camera)
     cols = None
-    if csv_path.exists():
+    if csv_path.exists() and csv_format_ok:
         cols = load_csv(csv_path)
         if cols.get("monotonic_s"):
             check_rate(r, cols)
@@ -339,8 +563,6 @@ def validate(folder: Path, args: argparse.Namespace) -> int:
                 check_unloaded(r, cols)
             if args.reference is not None:
                 check_reference(r, cols, args.reference, args.axis, args.direction)
-        else:
-            r.check(False, "torque_sensor.csv has data rows")
     if has_cam:
         check_camera(r, folder, run_info, args)
     if cols and cols.get("monotonic_s") and has_cam:
