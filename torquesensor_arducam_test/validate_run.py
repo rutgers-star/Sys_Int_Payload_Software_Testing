@@ -236,6 +236,8 @@ def check_streams(r: Results, folder: Path, run_info: dict) -> None:
     if stats:
         r.check(stats.get("failed_reads", 0) == 0, "no sensor interface read errors",
                 f"{stats.get('failed_reads')} failed reads")
+        r.info("repeated sensor frames skipped", f"{stats.get('duplicate_frames', 0)} "
+               "(1-2 at the start is normal; many means the read loop is outrunning the sensor)")
 
 
 def check_drift(r: Results, cols: dict[str, list[float]], args: argparse.Namespace) -> None:

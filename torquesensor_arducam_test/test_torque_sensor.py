@@ -56,6 +56,7 @@ class SensorStats:
     reads: int = 0
     failed_reads: int = 0
     invalid_frames: int = 0
+    duplicate_frames: int = 0  # repeats of the previous frame's timestamp, not logged
     elapsed_s: float = 0.0
     interrupted: bool = False
 
@@ -219,6 +220,7 @@ def log_sensor(driver: Any, duration_s: float, csv_path: Path,
     start = time.monotonic()
     if t0 is None:
         t0 = start
+    last_ts = None
 
     with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
@@ -234,6 +236,14 @@ def log_sensor(driver: Any, duration_s: float, csv_path: Path,
                     if stats.failed_reads <= 5:
                         print(f"Read failed: {type(e).__name__}: {e}", file=sys.stderr)
                     continue
+
+                # The first read can return the frame buffered when the driver was
+                # activated, and the next read the same one again. A repeated
+                # sensor timestamp is not new data, so count it and skip it.
+                if last_ts is not None and frame.timestamp == last_ts:
+                    stats.duplicate_frames += 1
+                    continue
+                last_ts = frame.timestamp
 
                 now = time.monotonic()
                 elapsed = now - start
@@ -273,6 +283,7 @@ def print_stats(stats: SensorStats, csv_path: Path) -> None:
     print(f"Reads:          {stats.reads}")
     print(f"Failed reads:   {stats.failed_reads}")
     print(f"Invalid frames: {stats.invalid_frames}")
+    print(f"Repeated frames skipped: {stats.duplicate_frames}")
     print(f"Sample rate:    {stats.rate_hz:.1f} Hz")
     print(f"CSV:            {csv_path}")
 
