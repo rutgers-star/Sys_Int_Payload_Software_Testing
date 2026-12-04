@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Correlate the largest torque-sensor step/spike with its nearest camera frame.
 
+TP torque step 8: timestamp correlation between the torque and camera streams
+(the RVM cites CDH-2 / CDH-8; the pressure sensor is no longer used). Both
+times come from met_s, which is on the Pi monotonic clock.
+
 Usage: python3 tap_event.py results/both_<UTC> [--threshold-ms 100]
 """
 
