@@ -10,9 +10,9 @@ no DCE, reaction wheels, Maxon motor or IMU, and nothing from the PayloadSoftwar
 | `test_torque_sensor.py` | Configures, tares and activates the sensor, reads it for N seconds, prints Fx Fy Fz Tx Ty Tz at about 10 Hz, logs every sample to CSV, reports the sample rate and failed reads. |
 | `test_arducam.py` | Records an N second black-and-white 960x540 24 fps H.264 clip with frame timestamps and checks the output. |
 | `test_both.py` | **Simultaneous capture.** Runs both at the same time (20 s by default), logs the run, keeps the two streams in separate files on one shared clock, and validates the result. See [Simultaneous capture](#simultaneous-capture-20-s). |
-| `validate_run.py` | Checks a results folder against the pass criteria (10 Hz, gaps, tare noise, reference torque tolerance, camera 960x540 / 24 fps / duration, both streams overlap). See [Validate](#validate-a-run). |
-| `verify_run.py` | Recomputes stream-file SHA-256 hashes and checks a copied results folder. |
-| `tap_event.py` | Finds the largest torque step/spike and correlates it with the nearest camera frame. |
+| `validate_run.py` | Checks a results folder against RVM RevE and the payload TP (PAY-6 torque >= 5 Hz, PAY-9 camera 960x540 / 24 fps, PAY-11 tare noise, PAY-12 reference loads, PAY-13 RAM, 500 s full run window, format, drift, shared timebase) and ends with a RevE summary table. See [Validate](#validate-a-run). |
+| `verify_run.py` | TP payload computer step 6: recomputes stream-file SHA-256 hashes and checks a copied results folder. |
+| `tap_event.py` | TP torque step 8: finds the largest torque step/spike and correlates it with the nearest camera frame (timestamp correlation, RVM CDH-2 / CDH-8). |
 
 The sensor and camera tests default to 10 seconds and `test_both.py` to 20.
 All write to `results/` inside this folder (ignored by git).
@@ -110,8 +110,14 @@ as in a real experiment. Run it on the payload Pi itself.
    cd torquesensor_arducam_test
    source .venv/bin/activate
    python3 test_both.py                      # 20 s (-d N for another length)
-   python3 test_both.py --min-mem-gb 4       # also check RAM against the payload spec
+   python3 test_both.py -d 500 --full-run    # full run window (500 s) for PAY-6 / PAY-9
    ```
+
+   RAM is always checked against 8 GB (RevE PAY-13); pass `--min-mem-gb N` to
+   change it. The camera clip comes out about 0.4 s shorter than `-d` because of
+   camera startup, so a `-d 500` clip is about 499.6 s and PAY-9 shows NOT
+   DEMONSTRATED (or FAIL with `--full-run`). Use `-d 501` when the clip itself must
+   cover 500 s.
 
    Add `--port /dev/ttyACM1` if the sensor is not on `ttyACM0`. Ctrl+C stops
    early and still shuts everything down cleanly.
@@ -131,25 +137,38 @@ as in a real experiment. Run it on the payload Pi itself.
    | `checksums.sha256` | SHA-256 hashes of the four stream files; verify after copying the folder |
    | `bota_config_used.json`, `camera_stderr.log` | Exact sensor config and the camera tool's log |
 
-**What the run checks** (against the verification procedure):
+**RVM RevE requirements** (RevE renumbered the payload requirements; every ID in
+this folder is a RevE ID. `validate_run.py` ends with this table filled in as
+PASS / FAIL / NOT DEMONSTRATED):
+
+| RevE ID | Requirement | TP steps | How this code checks it |
+| --- | --- | --- | --- |
+| PAY-6 | Sample at not less than 5 Hz for the full run window | Torque 1, 2, 7 | Rate >= 5 Hz, strictly increasing timestamps, mean interval <= 100 ms and no gap > 200 ms (TP step 7 limits, written for the old 10 Hz), no invalid frames, recorded >= 500 s |
+| PAY-9 | Monochrome video >= 960x540 at >= 24 fps for the full run window | Camera 1-4 | Configured 960x540, 24 fps, `--saturation 0`; measured fps, no dropped frames, clip length, clean exit, clip >= 500 s |
+| PAY-11 | Noise-free moment resolution < 0.76 mN*m | Torque 3, 4 | `--unloaded`: tare offset and 3-sigma noise (TP limit 0.14 mN*m, stricter); `--reference 0.0014`: smallest load. Confirmation only: the RVM closes it by datasheet inspection |
+| PAY-12 | Moment range >= 11.95 mN*m | Torque 5, 6 | `--reference N`: load within the tolerance. The sweep stops at 8.32 mN*m, so this always shows NOT DEMONSTRATED with the tested range: the RVM closes it by datasheet inspection |
+| PAY-13 | payOBC RAM >= 8 GB | Integrated 1 | `MemTotal` >= 8 GB with 10 % allowance (an 8 GB Pi 4 reports about 7.6 GB). Supporting only: closed by inspection of the spec and the payOBC configuration record |
+
+The full run window is 500 s (FSW-6). A shorter run never shows PAY-6 / PAY-9 as
+PASS: it prints a WARN and marks them NOT DEMONSTRATED, or FAIL with `--full-run`.
+
+**What the run checks** (against the TP):
 
 | Procedure step | Check |
 | --- | --- |
-| Dedicated Pi 4B with enough memory | Reports model, RAM and OS; fails if the model is not a Pi 4, or RAM is under `--min-mem-gb`. Without `--min-mem-gb` the RAM is only reported, so set it to the spec. |
+| Dedicated Pi 4B with enough memory (integrated 1, PAY-13) | Reports model, RAM and OS; fails if the model is not a Pi 4 or RAM is under 8 GB (`--min-mem-gb` to change). "Separate from the OBC" is a physical check. |
 | Both interfaces active at once | Camera must be seen by libcamera, the sensor must configure, tare and activate, and the camera must record while the sensor logs |
 | Simultaneous acquisition | Camera and sensor start together; the sensor log covers the whole recording |
 | Distinct, not merged | Separate files with their own stream ids (`TORQUE`, `CAMERA`) in `run_info.json` |
-| Dropped data, drift, interface errors | Sensor rate, gaps over 200 ms, invalid frames and failed reads; missing camera frames and frame rate; sensor-clock vs Pi-clock drift (50 ms allowed, `validate_run.py --drift-tol-ms`); camera exit code and log; Pi under-voltage/throttling flags |
+| Dropped data, drift, interface errors (integrated 6) | Sensor rate, gaps over 200 ms, invalid frames and failed reads; missing camera frames and frame rate; sensor-clock vs Pi-clock drift (50 ms allowed, `validate_run.py --drift-tol-ms`; this limit is our own number, not from the RVM or TP, and the sensor clock is not used for `met_s`); camera exit code and log; Pi under-voltage/throttling flags |
 | Consistent timestamps | Both streams carry UTC, Pi monotonic time and `met_s`, seconds since camera launch (the shared MET zero). Camera frames are placed on it from when the video file first has data, so they are good to roughly tens of ms; the camera's own timestamps alone are on its own clock. |
 | File integrity (DAQ step 6) | `checksums.sha256` covers `torque_sensor.csv`, `camera.h264`, `camera_pts.txt` and `camera_frames.csv`. Run `python3 verify_run.py results/both_<time>` after copying the folder; it exits 1 if a file is missing or changed. |
 | Format (DAQ step 7) | `validate_run.py` checks the exact sensor CSV header and numeric rows, H.264 Annex-B start code/SPS/PPS/960x540 dimensions, and the camera PTS v2 header. |
-| Tap correlation (Torque step 8 / PAY-8) | `tap_event.py results/both_<time>` finds the largest change from a trailing 1 s median on any force/torque axis, then checks the nearest camera frame is within 100 ms. Use `--threshold-ms N` to change the limit. Frame placement is good to roughly tens of ms. |
+| Tap correlation (TP torque step 8; timestamp correlation, RVM CDH-2 / CDH-8) | `tap_event.py results/both_<time>` finds the largest change from a trailing 1 s median on any force/torque axis, then checks the nearest camera frame is within 100 ms. Use `--threshold-ms N` to change the limit. Frame placement is good to roughly tens of ms. |
 
 Not automated: confirming the payload Pi is a separate unit from the main OBC is
-a physical check, and the Pi 4B memory spec number has to come from the
-requirements (pass it as `--min-mem-gb`; `MemTotal` reads a little below the
-installed RAM, so the check allows 10 %). For the full-length experiment cycle
-run `python3 test_both.py -d <seconds>` and read the same report.
+a physical check. For the full run window run `python3 test_both.py -d 500`
+(or `-d 501`, see above) and read the same report.
 
 ### Validate a run
 
@@ -158,18 +177,22 @@ only needs the standard library, so it also runs on a laptop after you copy the
 folder off the Pi.
 
 ```bash
-python3 test_both.py -d 500                                   # full-length 500 s run, sensor unloaded
-python3 validate_run.py results/both_<time> --unloaded        # tare offset and 3-sigma noise
+python3 test_both.py -d 500                                   # full run window, sensor unloaded
+python3 validate_run.py results/both_<time> --unloaded --full-run   # PAY-6/PAY-9 full window, PAY-11 step 3
+python3 verify_run.py results/both_<time>                      # TP payload computer step 6, on the copy
+python3 tap_event.py results/both_<time> --threshold-ms 100    # TP torque step 8 (tap during the run)
 python3 test_both.py -d 30                                    # hold a reference load for the whole run
-python3 validate_run.py results/both_<time> --reference 0.00756 --axis tz --direction CW
-python3 verify_run.py results/both_<time>                      # after copying a run folder
-python3 tap_event.py results/both_<time> --threshold-ms 100    # torque/camera tap correlation
+python3 validate_run.py results/both_<time> --reference 0.00140 --axis tz --direction CW   # PAY-11, step 4
+python3 validate_run.py results/both_<time> --reference 0.00756 --axis tz --direction CCW  # PAY-12, steps 5-6
 ```
 
 `--reference` prints a row for the torque test table (applied, reported, error,
-error %, within tolerance). The tolerance is the larger of 5 % and 0.00007 N*m.
+error %, within tolerance). The tolerance is the larger of 5 % and 0.00007 N*m
+(TP steps 4-6). A reference of 0.0014 N*m counts toward PAY-11 (step 4); any
+other load counts toward PAY-12 (steps 5-6) and is reported as the tested range
+only, since the sweep never reaches 11.95 mN*m.
 The `--unloaded` and `--reference` checks use the whole run, so the sensor must
-be unloaded or held at the reference for all of it. The sweep (procedure step 6)
+be unloaded or held at the reference for all of it. The sweep (TP torque step 6)
 is one run per load point. Use `--axis` for whichever torque axis your fixture loads.
 
 ### If the sensor fails to configure

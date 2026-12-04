@@ -12,8 +12,15 @@ results folder with the two streams kept in separate, identifiable files:
   camera_frames.csv    stream CAMERA  - those frames placed on the shared clock
   run.log              timestamped log of both streams and the run
   run_info.json        stream manifest, shared clock zero, Pi details
-  validation.txt       PASS/FAIL report from validate_run.py
-  checksums.sha256     SHA-256 hashes for the four stream files
+  validation.txt       PASS/FAIL report from validate_run.py, ending in the
+                       RVM RevE summary (PAY-6, PAY-9, PAY-11, PAY-12, PAY-13)
+  checksums.sha256     SHA-256 hashes for the four stream files (TP payload
+                       computer step 6; check with verify_run.py)
+
+PAY-6 and PAY-9 hold for the 500 s full run window (FSW-6). A shorter run
+reports them NOT DEMONSTRATED; --full-run makes that a FAIL. The camera clip is
+about 0.4 s shorter than -d because of camera startup, so use -d 501 if the
+clip itself must reach 500 s.
 
 Both streams carry UTC time, the Pi monotonic clock and met_s: seconds since
 camera launch, the shared mission elapsed time (MET) zero. Camera frames are
@@ -154,9 +161,12 @@ def main() -> int:
     add_camera_args(parser)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR,
                         help="base folder for results (default: %(default)s)")
-    parser.add_argument("--min-mem-gb", type=float,
-                        help="fail the memory check if the Pi has less RAM than this (the "
-                             "payload memory spec); without it memory is only reported")
+    parser.add_argument("--min-mem-gb", type=float, default=validate_run.DEFAULT_MIN_MEM_GB,
+                        help="minimum payOBC RAM in GB for the PAY-13 check (default: %(default)s)")
+    parser.add_argument("--full-run", action="store_true",
+                        help=f"FAIL PAY-6 / PAY-9 if the recording is shorter than the "
+                             f"{validate_run.FULL_RUN_WINDOW_S:g} s full run window "
+                             "(use with -d 500 or more; default: NOT DEMONSTRATED)")
     args = parser.parse_args()
 
     out_dir = args.out_dir / f"both_{utc_stamp()}"
@@ -280,7 +290,7 @@ def main() -> int:
         rc = validate_run.validate(out_dir, argparse.Namespace(
             unloaded=False, reference=None, axis="tz", direction=None, duration=args.duration,
             duration_tol=1.0, drift_tol_ms=validate_run.DEFAULT_DRIFT_TOL_MS,
-            min_mem_gb=args.min_mem_gb))
+            min_mem_gb=args.min_mem_gb, full_run=args.full_run))
     print(buf.getvalue())
     (out_dir / "validation.txt").write_text(buf.getvalue())
 
@@ -291,7 +301,10 @@ def main() -> int:
                     ", ".join(missing_checksums))
 
     verdict = sensor_ok and cam_ok and rc == 0
-    log.info("Overall: %s. Output folder: %s", "PASS" if verdict else "FAIL", out_dir)
+    open_reqs = [k for k, v in validate_run.LAST_STATUS.items() if v == "NOT DEMONSTRATED"]
+    log.info("Overall: %s%s. Output folder: %s",
+             "PASS for the checks run" if verdict else "FAIL",
+             f"; RevE NOT DEMONSTRATED: {', '.join(open_reqs)}" if open_reqs else "", out_dir)
     return 0 if verdict else 1
 
 

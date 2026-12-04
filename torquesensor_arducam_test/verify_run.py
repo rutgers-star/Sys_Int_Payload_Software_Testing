@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Verify the stream-file SHA-256 hashes in a results folder.
 
+TP payload computer step 6 (retrieved data matches what was stored). Run it on
+the copy after retrieving the folder from the Pi (step 5).
+
 Usage: python3 verify_run.py results/both_<UTC>
 """
 

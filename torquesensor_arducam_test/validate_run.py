@@ -1,28 +1,39 @@
 #!/usr/bin/env python3
 """Check a test_both.py / test_torque_sensor.py / test_arducam.py results folder
-against the torque and camera pass criteria in the verification procedure.
+against RVM RevE and the payload test procedure (TP).
 
-Checks (each prints PASS / FAIL / INFO):
-  PAY-8   torque rate >= 10 Hz, timestamps strictly increasing, mean interval
-          <= 100 ms, no gap > 200 ms, no invalid frames
-  Step 3  (--unloaded) tare offset within +-0.00007 N*m and 3-sigma noise
-          <= 0.00014 N*m on every torque axis
-  PAY-14  (--reference N*m --axis tz) mean torque within max(5 %, 0.00007) N*m
-          of the applied reference; also prints a row for the torque test table
-  PAY-12  camera 960x540 at >= 24 fps, clip length within --duration-tol of the
-          requested duration, non-empty video, camera exited cleanly
-  Concurrent (test_both.py folders): both streams present, in separate files
-          with their own stream ids, no sensor read errors, no dropped camera
-          frames, sensor-vs-Pi clock drift within --drift-tol-ms, both streams on
-          one MET timebase, the sensor log covers the whole camera recording
-          window, the computer is a Pi 4 with enough RAM (--min-mem-gb) and had
-          no under-voltage/throttling during the run
+Checks (each prints PASS / FAIL / WARN / INFO), by RevE requirement:
+  PAY-6   (TP torque steps 1, 2, 7) torque sampled at >= 5 Hz, timestamps
+          strictly increasing, mean interval <= 100 ms, no gap > 200 ms, no
+          invalid frames, for the full run window (500 s, FSW-6)
+  PAY-9   (TP camera steps 1-4) video 960x540 at >= 24 fps, no dropped frames,
+          clip length within --duration-tol of the request, camera exited
+          cleanly, for the full run window (500 s, FSW-6)
+  PAY-11  (TP torque step 3, --unloaded) tare offset within +-0.00007 N*m and
+          3-sigma noise <= 0.00014 N*m on every torque axis;
+          (TP torque step 4, --reference 0.0014) smallest load within tolerance
+  PAY-12  (TP torque steps 5, 6, --reference N*m) load within max(5 %, 0.00007)
+          N*m; prints a row for the torque test table. The sweep only reaches
+          8.32 mN*m, below the 11.95 mN*m requirement, so PAY-12 is never shown
+          as PASS here: it is closed by datasheet inspection.
+  PAY-13  (TP integrated step 1) payOBC RAM >= 8 GB (default; --min-mem-gb).
+          Supporting only: closed by inspection of the spec and the payOBC
+          configuration record.
+  Not RevE IDs: TP payload computer steps 4-7 and integrated step 6 (format
+          checks, stream separation, read errors, power flags, sensor-vs-Pi
+          clock drift within --drift-tol-ms, shared MET timebase, overlap).
+          Checksums are verified by verify_run.py and the tap by tap_event.py.
+
+A run shorter than the full run window prints a WARN and marks PAY-6 / PAY-9
+NOT DEMONSTRATED; --full-run makes that a FAIL. The output ends with a table of
+RevE ID -> PASS / FAIL / NOT DEMONSTRATED for the TP result cells.
 
 Examples:
-  python validate_run.py results/both_20261120T170000Z --unloaded
-  python validate_run.py results/both_20261120T170000Z --reference 0.00756 --axis tz
+  python validate_run.py results/both_20261120T170000Z --unloaded --full-run
+  python validate_run.py results/both_20261120T170000Z --reference 0.00756 --axis tz --direction CCW
 
 Exit code 0 if every check passes, 1 if any fails, 2 if the folder is unusable.
+NOT DEMONSTRATED alone does not fail the exit code unless --full-run is given.
 """
 
 from __future__ import annotations
@@ -38,15 +49,45 @@ from pathlib import Path
 
 from test_torque_sensor import CSV_HEADER
 
-DEFAULT_DRIFT_TOL_MS = 50.0   # allowed sensor-clock vs Pi-clock drift over a run (half a 10 Hz sample)
-MIN_RATE_HZ = 10.0
+# --- Limits from RVM RevE ---------------------------------------------------
+MIN_RATE_HZ = 5.0             # RevE PAY-6: sample the MSS and LSS at not less than 5 Hz
+MIN_FPS = 24.0                # RevE PAY-9: not less than 24 fps ...
+MIN_WIDTH, MIN_HEIGHT = 960, 540  # ... at not less than 960 x 540
+FULL_RUN_WINDOW_S = 500.0     # "full run window" of PAY-6 / PAY-9 (FSW-6)
+DEFAULT_MIN_MEM_GB = 8.0      # RevE PAY-13: payOBC RAM not less than 8 GB
+PAY11_RESOLUTION_NM = 0.00076  # RevE PAY-11: noise-free resolution < 0.76 mN*m (datasheet)
+PAY12_RANGE_NM = 0.01195      # RevE PAY-12: range not less than 11.95 mN*m (datasheet)
+
+# --- Limits from the payload TP, not from RevE -------------------------------
+# Torque step 7: interval and gap limits were written for the old RevD 10 Hz
+# rate. Kept unchanged; they are stricter than RevE's 5 Hz needs.
 MAX_MEAN_INTERVAL_S = 0.100
 MAX_GAP_S = 0.200
+# Torque step 3: tare offset and 3-sigma noise. Stricter than PAY-11's 0.76 mN*m.
 OFFSET_TOL_NM = 0.00007
 NOISE_3SIGMA_NM = 0.00014
+# Torque steps 4-6: within 5 % of reading or 0.00007 N*m, whichever is larger.
 REL_TOL = 0.05
-MIN_FPS = 24.0
+SMALLEST_LOAD_NM = 0.00140    # TP torque step 4 load; other loads are steps 5-6
+
+# --- Our own thresholds, from neither RevE nor the TP ------------------------
+# Allowed sensor-clock vs Pi-clock drift over a run. Chosen as half a 10 Hz
+# sample. The shared timebase (met_s) does not use the sensor clock.
+DEFAULT_DRIFT_TOL_MS = 50.0
+
 AXES = ("tx", "ty", "tz")
+
+# RevE status of the most recent validate() call, for callers such as test_both.py.
+LAST_STATUS: dict[str, str] = {}
+
+# RevE requirement -> (TP steps, short requirement text) for the closing table.
+REQUIREMENTS = {
+    "PAY-6": ("Torque 1, 2, 7", "torque sampled >= 5 Hz for the full run window"),
+    "PAY-9": ("Camera 1-4", "video >= 960x540 at >= 24 fps for the full run window"),
+    "PAY-11": ("Torque 3, 4", "noise-free moment resolution < 0.76 mN*m"),
+    "PAY-12": ("Torque 5, 6", "moment range >= 11.95 mN*m"),
+    "PAY-13": ("Integrated 1", "payOBC RAM >= 8 GB"),
+}
 
 
 class _BitReader:
@@ -174,7 +215,7 @@ def _sps_resolution(nal: bytes) -> tuple[int, int]:
 def check_data_format(r: Results, folder: Path, require_torque: bool = True,
                       require_camera: bool = True) -> bool:
     """Check the acquisition files' CSV, Annex-B H.264 and PTS formats."""
-    print("\nDAQ format checks (procedure step 7)")
+    r.section("DAQ format checks (TP payload computer step 7)")
     ok = True
     csv_path = folder / "torque_sensor.csv"
     csv_valid = False
@@ -265,18 +306,68 @@ def check_data_format(r: Results, folder: Path, require_torque: bool = True,
 
 
 class Results:
+    """Prints checks and tallies them against the RevE requirement(s) in force."""
+
     def __init__(self) -> None:
         self.failed = 0
+        self.other_failed = 0  # failures not tied to a RevE ID (format, drift, ...)
+        self.active: tuple[str, ...] = ()
+        self.req = {k: {"checks": 0, "failed": 0, "open": [], "notes": []} for k in REQUIREMENTS}
+
+    def section(self, title: str, *reqs: str) -> None:
+        """Start a report section; following checks count toward reqs."""
+        print(f"\n{title}")
+        self.active = reqs
 
     def check(self, ok: bool, label: str, detail: str = "") -> bool:
         print(f"  [{'PASS' if ok else 'FAIL'}] {label}" + (f" - {detail}" if detail else ""))
         if not ok:
             self.failed += 1
+            if not self.active:
+                self.other_failed += 1
+        for k in self.active:
+            self.req[k]["checks"] += 1
+            if not ok:
+                self.req[k]["failed"] += 1
         return ok
 
     @staticmethod
     def info(label: str, detail: str = "") -> None:
         print(f"  [INFO] {label}" + (f" - {detail}" if detail else ""))
+
+    @staticmethod
+    def warn(label: str, detail: str = "") -> None:
+        print(f"  [WARN] {label}" + (f" - {detail}" if detail else ""))
+
+    def not_demonstrated(self, req: str, reason: str) -> None:
+        self.req[req]["open"].append(reason)
+
+    def note(self, req: str, text: str) -> None:
+        self.req[req]["notes"].append(text)
+
+    def status(self, req: str) -> str:
+        d = self.req[req]
+        if d["failed"]:
+            return "FAIL"
+        if d["checks"] == 0 or d["open"]:
+            return "NOT DEMONSTRATED"
+        return "PASS"
+
+    def summary(self) -> None:
+        print("\nRVM RevE summary (for the TP result cells)")
+        print(f"  {'RevE ID':<8} {'TP steps':<14} {'Result':<17} Detail")
+        for k, (steps, text) in REQUIREMENTS.items():
+            d, status = self.req[k], self.status(k)
+            if status == "FAIL":
+                detail = f"{d['failed']} of {d['checks']} check(s) failed"
+            elif d["checks"] == 0:
+                detail = "no check ran for this requirement in this run"
+            else:
+                detail = f"{d['checks']} check(s) passed"
+            detail = "; ".join([detail] + d["open"] + d["notes"])
+            print(f"  {k:<8} {steps:<14} {status:<17} {text}. {detail}")
+        print(f"  Other TP checks (format, streams, power, drift, timebase): "
+              f"{'all passed' if self.other_failed == 0 else f'{self.other_failed} failed'}")
 
 
 def load_csv(path: Path) -> dict[str, list[float]]:
@@ -311,7 +402,7 @@ def strictly_increasing(v: list[float]) -> bool:
 
 
 def check_rate(r: Results, cols: dict[str, list[float]]) -> None:
-    print("\nTorque sensor - rate and timestamps (PAY-8)")
+    r.section("Torque sensor - rate and timestamps (PAY-6, TP torque steps 1, 2, 7)", "PAY-6")
     mono = cols["monotonic_s"]
     n = len(mono)
     if not r.check(n >= 2, "enough samples", f"{n} samples"):
@@ -319,14 +410,15 @@ def check_rate(r: Results, cols: dict[str, list[float]]) -> None:
     span = mono[-1] - mono[0]
     dts = [b - a for a, b in zip(mono, mono[1:])]
     rate = (n - 1) / span if span > 0 else 0.0
-    r.check(rate >= MIN_RATE_HZ, f"rate >= {MIN_RATE_HZ:g} Hz",
+    r.check(rate >= MIN_RATE_HZ, f"rate >= {MIN_RATE_HZ:g} Hz (RevE PAY-6)",
             f"{rate:.1f} Hz over {span:.1f} s ({n} samples)")
     r.check(strictly_increasing(mono), "Pi timestamps strictly increasing")
     r.check(strictly_increasing(cols["sensor_timestamp"]), "sensor frame timestamps strictly increasing")
     mean_dt = statistics.fmean(dts)
-    r.check(mean_dt <= MAX_MEAN_INTERVAL_S, f"mean interval <= {MAX_MEAN_INTERVAL_S * 1000:.0f} ms",
+    r.check(mean_dt <= MAX_MEAN_INTERVAL_S,
+            f"mean interval <= {MAX_MEAN_INTERVAL_S * 1000:.0f} ms (TP torque step 7 limit)",
             f"{mean_dt * 1000:.1f} ms")
-    r.check(max(dts) <= MAX_GAP_S, f"no gap > {MAX_GAP_S * 1000:.0f} ms",
+    r.check(max(dts) <= MAX_GAP_S, f"no gap > {MAX_GAP_S * 1000:.0f} ms (TP torque step 7 limit)",
             f"largest gap {max(dts) * 1000:.1f} ms")
     over = sum(d > MAX_MEAN_INTERVAL_S for d in dts)
     r.info("intervals > 100 ms", f"{over} of {len(dts)}")
@@ -337,8 +429,12 @@ def check_rate(r: Results, cols: dict[str, list[float]]) -> None:
 
 
 def check_unloaded(r: Results, cols: dict[str, list[float]]) -> None:
-    print("\nTorque sensor - unloaded zero offset and noise (procedure step 3)")
+    r.section("Torque sensor - unloaded zero offset and noise (PAY-11, TP torque step 3)", "PAY-11")
     r.info("note", "only valid if the sensor was unloaded for the whole run")
+    r.info("limits", f"TP step 3 limits are checked (3-sigma <= {NOISE_3SIGMA_NM * 1000:g} mN*m), "
+                     f"stricter than RevE PAY-11 (< {PAY11_RESOLUTION_NM * 1000:g} mN*m); "
+                     "the RVM closes PAY-11 by datasheet inspection and this test confirms it")
+    r.note("PAY-11", "TP step 3 (unloaded noise) in this run; RVM closes PAY-11 by datasheet inspection")
     for ax in AXES:
         v = cols[ax]
         mean, sd = statistics.fmean(v), statistics.pstdev(v)
@@ -350,7 +446,21 @@ def check_unloaded(r: Results, cols: dict[str, list[float]]) -> None:
 
 def check_reference(r: Results, cols: dict[str, list[float]], ref: float, axis: str,
                     direction: str | None) -> None:
-    print(f"\nTorque sensor - reference load {ref:g} N*m on {axis} (PAY-14)")
+    smallest = abs(ref - SMALLEST_LOAD_NM) <= OFFSET_TOL_NM
+    if smallest:
+        r.section(f"Torque sensor - reference load {ref:g} N*m on {axis} (PAY-11, TP torque step 4)",
+                  "PAY-11")
+        r.note("PAY-11", f"TP step 4 ({ref * 1000:g} mN*m load) in this run; "
+                         "RVM closes PAY-11 by datasheet inspection")
+    else:
+        r.section(f"Torque sensor - reference load {ref:g} N*m on {axis} (PAY-12, TP torque steps 5, 6)",
+                  "PAY-12")
+        r.info("tested range only", f"this load is {abs(ref) * 1000:g} mN*m and the TP sweep stops at "
+               f"8.32 mN*m, below RevE PAY-12's {PAY12_RANGE_NM * 1000:g} mN*m; the RVM closes PAY-12 "
+               "by datasheet inspection and this test confirms the tested range only")
+        if abs(ref) < PAY12_RANGE_NM:
+            r.not_demonstrated("PAY-12", f"range tested to {abs(ref) * 1000:g} mN*m only, "
+                                         f"{PAY12_RANGE_NM * 1000:g} mN*m closed by datasheet inspection")
     r.info("note", "only valid if the load was held for the whole run (start/end transients skew the mean)")
     reported = statistics.fmean(cols[axis])
     err = reported - ref
@@ -366,7 +476,7 @@ def check_reference(r: Results, cols: dict[str, list[float]], ref: float, axis: 
 
 
 def check_camera(r: Results, folder: Path, run_info: dict, args: argparse.Namespace) -> None:
-    print("\nCamera (PAY-12)")
+    r.section("Camera (PAY-9, TP camera steps 1-4)", "PAY-9")
     video, pts_path = folder / "camera.h264", folder / "camera_pts.txt"
     size = video.stat().st_size if video.exists() else 0
     r.check(size > 0, "video file present and non-empty", f"{size / 1e6:.2f} MB")
@@ -377,7 +487,8 @@ def check_camera(r: Results, folder: Path, run_info: dict, args: argparse.Namesp
     fps = (len(pts) - 1) / span if span > 0 else 0.0
     r.check(strictly_increasing(pts), "frame timestamps strictly increasing")
     # 1 % slack: a 24 fps clip commonly averages 23.9-24.0.
-    r.check(fps >= MIN_FPS * 0.99, f"frame rate >= {MIN_FPS:g} fps", f"{fps:.2f} fps")
+    r.check(fps >= MIN_FPS * 0.99, f"frame rate >= {MIN_FPS:g} fps (RevE PAY-9; 1 % averaging slack)",
+            f"{fps:.2f} fps")
     diffs = [b - a for a, b in zip(pts, pts[1:])]
     typical = statistics.median(diffs)
     gaps = [d for d in diffs if typical > 0 and d > 1.5 * typical]
@@ -394,9 +505,12 @@ def check_camera(r: Results, folder: Path, run_info: dict, args: argparse.Namesp
     cmd = run_info.get("camera_command")
     if cmd:
         w, h, fr = cmd_arg(cmd, "--width"), cmd_arg(cmd, "--height"), cmd_arg(cmd, "--framerate")
-        r.check(w is not None and h is not None and int(w) >= 960 and int(h) >= 540,
-                "resolution >= 960x540", f"{w}x{h}")
-        r.check(fr is not None and int(fr) >= 24, "configured frame rate >= 24", f"{fr} fps")
+        r.check(w is not None and h is not None and int(w) >= MIN_WIDTH and int(h) >= MIN_HEIGHT,
+                f"resolution >= {MIN_WIDTH}x{MIN_HEIGHT} (RevE PAY-9)", f"{w}x{h}")
+        r.check(fr is not None and int(fr) >= MIN_FPS, f"configured frame rate >= {MIN_FPS:g}",
+                f"{fr} fps")
+        r.check(cmd_arg(cmd, "--saturation") == "0", "monochrome (--saturation 0, RevE PAY-9)",
+                f"--saturation {cmd_arg(cmd, '--saturation')}")
     else:
         r.info("resolution", "no run_info.json, cannot confirm configured resolution")
     err = folder / "camera_stderr.log"
@@ -406,10 +520,14 @@ def check_camera(r: Results, folder: Path, run_info: dict, args: argparse.Namesp
 
 
 def check_system(r: Results, run_info: dict, args: argparse.Namespace) -> None:
-    print("\nPayload computer and interfaces")
+    r.section("Payload computer and interfaces")
     s = run_info.get("system")
+    min_gb = getattr(args, "min_mem_gb", None)
+    if min_gb is None:
+        min_gb = DEFAULT_MIN_MEM_GB
     if not s:
         r.info("computer details", "none in run_info.json (run test_both.py on the Pi)")
+        r.not_demonstrated("PAY-13", "no computer details recorded")
         return
     r.info("host", f"{s.get('hostname')} - {s.get('os')} - {s.get('python_bits')}-bit Python")
     model = s.get("pi_model")
@@ -417,16 +535,23 @@ def check_system(r: Results, run_info: dict, args: argparse.Namespace) -> None:
         r.check("Raspberry Pi 4" in model, "computer is a Raspberry Pi 4", model)
     else:
         r.info("computer model", f"not reported ({s.get('machine')}): this was not run on a Pi")
+
+    r.section(f"Payload computer RAM (PAY-13, TP integrated step 1)", "PAY-13")
     mem = s.get("mem_total_mb")
     if mem is None:
         r.info("memory", "not reported")
-    elif getattr(args, "min_mem_gb", None) is not None:
-        # MemTotal is a little below the installed RAM (firmware/GPU share), so allow 10 %.
-        need = args.min_mem_gb * 1024 * 0.9
-        r.check(mem >= need, f"memory >= {args.min_mem_gb:g} GB (MemTotal, 10 % allowance)",
-                f"{mem} MB")
+        r.not_demonstrated("PAY-13", "RAM not reported")
     else:
-        r.info("memory", f"{mem} MB (pass --min-mem-gb to check against the spec)")
+        # MemTotal is a little below the installed RAM (kernel/firmware/GPU share):
+        # an 8 GB Pi 4 reports about 7.6 GB, so allow 10 %.
+        need = min_gb * 1024 * 0.9
+        r.check(mem >= need, f"memory >= {min_gb:g} GB (MemTotal, 10 % allowance)",
+                f"{mem} MB reported, {need:.0f} MB needed")
+    r.info("PAY-13 note", "supporting check only: PAY-13 is closed by inspection of the 8 GB "
+                          "spec plus the payOBC configuration record")
+    r.note("PAY-13", "supporting only; closed by inspection of the 8 GB spec + payOBC config record")
+
+    r.section("Payload computer power and thermal flags")
     before, after = run_info.get("throttled_before"), run_info.get("throttled_after")
     if before is None or after is None:
         r.info("power/thermal flags", "vcgencmd not available")
@@ -438,7 +563,7 @@ def check_system(r: Results, run_info: dict, args: argparse.Namespace) -> None:
 
 
 def check_streams(r: Results, folder: Path, run_info: dict) -> None:
-    print("\nStream separation and tagging")
+    r.section("Stream separation and tagging (TP integrated step 5)")
     streams = run_info.get("streams")
     if not streams:
         r.info("stream manifest", "none in run_info.json; checking default file names only")
@@ -459,7 +584,12 @@ def check_streams(r: Results, folder: Path, run_info: dict) -> None:
 
 
 def check_drift(r: Results, cols: dict[str, list[float]], args: argparse.Namespace) -> None:
-    print("\nTiming drift (sensor clock vs Pi clock)")
+    r.section("Timing drift, sensor clock vs Pi clock (TP integrated step 6)")
+    r.info("shared timebase clock", "met_s in torque_sensor.csv and camera_frames.csv is taken from "
+           "the Pi's monotonic clock (Python time.monotonic()), not the sensor's own timestamp, "
+           "so this drift does not affect stream correlation")
+    r.info("tolerance source", f"{getattr(args, 'drift_tol_ms', DEFAULT_DRIFT_TOL_MS):g} ms is our own "
+           "number (half a 10 Hz sample), not an RVM or TP limit")
     mono, ts = cols["monotonic_s"], cols["sensor_timestamp"]
     span_m, span_t = mono[-1] - mono[0], ts[-1] - ts[0]
     if span_m <= 0 or span_t <= 0:
@@ -478,7 +608,7 @@ def check_drift(r: Results, cols: dict[str, list[float]], args: argparse.Namespa
 
 
 def check_timebase(r: Results, folder: Path, cols: dict[str, list[float]], run_info: dict) -> None:
-    print("\nShared timebase (MET)")
+    r.section("Shared timebase, MET on the Pi monotonic clock (TP integrated step 7)")
     frames = folder / "camera_frames.csv"
     if not frames.exists() or "met_s" not in cols:
         r.info("MET alignment", "camera_frames.csv or met_s column missing (run test_both.py)")
@@ -497,8 +627,42 @@ def check_timebase(r: Results, folder: Path, cols: dict[str, list[float]], run_i
            "placed from first data in the file, good to roughly tens of ms")
 
 
+def check_full_run(r: Results, cols: dict[str, list[float]] | None, folder: Path,
+                   args: argparse.Namespace) -> None:
+    """PAY-6 / PAY-9 hold "for the full run window": only PASS when the recorded
+    duration is at least FULL_RUN_WINDOW_S. Shorter runs are NOT DEMONSTRATED,
+    or FAIL with --full-run. No tolerance is applied to the 500 s."""
+    full = getattr(args, "full_run", False)
+    spans = []
+    if cols and len(cols.get("monotonic_s", [])) >= 2:
+        mono = cols["monotonic_s"]
+        spans.append(("PAY-6", "torque sampling", "rate", mono[-1] - mono[0]))
+    pts_path = folder / "camera_pts.txt"
+    pts = load_pts(pts_path) if pts_path.exists() else []
+    if len(pts) >= 2:
+        spans.append(("PAY-9", "camera recording", "resolution/frame rate", (pts[-1] - pts[0]) / 1000.0))
+    if not spans:
+        return
+    r.section(f"Full run window ({FULL_RUN_WINDOW_S:g} s, FSW-6) for PAY-6 and PAY-9"
+              + (" [--full-run: short runs FAIL]" if full else ""))
+    for req, what, ok_what, span in spans:
+        r.active = (req,)
+        if span >= FULL_RUN_WINDOW_S:
+            r.check(True, f"{req} {what} covers the full run window", f"{span:.2f} s recorded")
+            continue
+        earlier_ok = r.req[req]["failed"] == 0
+        msg = (f"{ok_what} {'OK' if earlier_ok else 'checked'} but run is {span:.2f} s, "
+               f"full run window ({FULL_RUN_WINDOW_S:g} s) not demonstrated")
+        if full:
+            r.check(False, f"{req} {what} covers the full run window", msg)
+        else:
+            r.warn(f"{req} {what}", msg)
+            r.not_demonstrated(req, f"run is {span:.1f} s < {FULL_RUN_WINDOW_S:g} s full run window")
+    r.active = ()
+
+
 def check_concurrent(r: Results, folder: Path, cols: dict[str, list[float]], run_info: dict) -> None:
-    print("\nConcurrent operation (integrated test)")
+    r.section("Concurrent operation (TP integrated steps 2-4)")
     launch = run_info.get("camera_launch_monotonic_s")
     sensor0 = run_info.get("sensor_start_monotonic_s")
     dur = run_info.get("duration_s")
@@ -527,7 +691,11 @@ def main() -> int:
     p.add_argument("--duration-tol", type=float, default=1.0, help="allowed clip length error in s (default: 1.0)")
     p.add_argument("--drift-tol-ms", type=float, default=DEFAULT_DRIFT_TOL_MS,
                    help="allowed sensor-clock vs Pi-clock drift over the run in ms (default: %(default)s)")
-    p.add_argument("--min-mem-gb", type=float, help="minimum RAM in GB (the payload memory spec)")
+    p.add_argument("--min-mem-gb", type=float, default=DEFAULT_MIN_MEM_GB,
+                   help="minimum payOBC RAM in GB (default: %(default)s, RevE PAY-13)")
+    p.add_argument("--full-run", action="store_true",
+                   help=f"FAIL PAY-6 / PAY-9 if the run is shorter than the {FULL_RUN_WINDOW_S:g} s "
+                        "full run window (default: report NOT DEMONSTRATED)")
     args = p.parse_args()
     return validate(args.folder, args)
 
@@ -565,13 +733,24 @@ def validate(folder: Path, args: argparse.Namespace) -> int:
                 check_reference(r, cols, args.reference, args.axis, args.direction)
     if has_cam:
         check_camera(r, folder, run_info, args)
+    check_full_run(r, cols, folder, args)
     if cols and cols.get("monotonic_s") and has_cam:
         check_streams(r, folder, run_info)
         check_system(r, run_info, args)
         check_drift(r, cols, args)
         check_timebase(r, folder, cols, run_info)
         check_concurrent(r, folder, cols, run_info)
+    else:
+        r.not_demonstrated("PAY-13", "only checked on test_both.py runs")
+    if not getattr(args, "unloaded", False) and (getattr(args, "reference", None) is None or
+                                                 abs(args.reference - SMALLEST_LOAD_NM) > OFFSET_TOL_NM):
+        r.not_demonstrated("PAY-11", "run with --unloaded (step 3) or --reference 0.0014 (step 4)")
+    if getattr(args, "reference", None) is None or abs(args.reference - SMALLEST_LOAD_NM) <= OFFSET_TOL_NM:
+        r.not_demonstrated("PAY-12", "run with --reference N (steps 5, 6)")
 
+    r.summary()
+    LAST_STATUS.clear()
+    LAST_STATUS.update({k: r.status(k) for k in REQUIREMENTS})
     print(f"\n{'ALL CHECKS PASSED' if r.failed == 0 else f'{r.failed} CHECK(S) FAILED'}")
     return 0 if r.failed == 0 else 1
 
