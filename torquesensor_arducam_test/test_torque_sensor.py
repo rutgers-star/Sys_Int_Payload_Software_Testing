@@ -200,7 +200,8 @@ def log_sensor(driver: Any, duration_s: float, csv_path: Path,
                print_hz: float = 10.0, quiet: bool = False,
                stop_when: Callable[[], bool] | None = None,
                t0: float | None = None,
-               emit: Callable[[str], None] = print) -> SensorStats:
+               emit: Callable[[str], None] = print,
+               on_frame: Callable[[float, Any, Any], None] | None = None) -> SensorStats:
     """Read frames for duration_s, writing every frame to csv_path.
 
     Uses read_frame_blocking() so each loop iteration is one new frame. With
@@ -213,6 +214,8 @@ def log_sensor(driver: Any, duration_s: float, csv_path: Path,
     t0: monotonic time that is zero on the shared mission-elapsed-time (MET)
         clock, written to the met_s column. Defaults to the start of logging.
     emit: where the status lines go (print by default, a logger for the run log).
+    on_frame: called as on_frame(met_s, force, torque) for every valid frame
+        after it is logged, e.g. to forward samples to the busOBC.
     """
     stats = SensorStats()
     print_period = 1.0 / print_hz
@@ -260,6 +263,8 @@ def log_sensor(driver: Any, duration_s: float, csv_path: Path,
                     int(s.val), int(s.invalid), int(s.overrange), int(s.throttled),
                     fx, fy, fz, tx, ty, tz, frame.temperature,
                 ])
+                if on_frame is not None and not s.invalid:
+                    on_frame(now - t0, (fx, fy, fz), (tx, ty, tz))
 
                 if not quiet and elapsed >= next_print:
                     next_print = elapsed + print_period

@@ -43,6 +43,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import obc_link
 import validate_run
 from test_arducam import (
     STARTUP_GRACE_S, CameraError, FirstDataWatcher, add_camera_args, camera_command,
@@ -167,6 +168,14 @@ def main() -> int:
                         help=f"FAIL PAY-6 / PAY-9 if the recording is shorter than the "
                              f"{validate_run.FULL_RUN_WINDOW_S:g} s full run window "
                              "(use with -d 500 or more; default: NOT DEMONSTRATED)")
+    parser.add_argument("--send-obc", action="store_true",
+                        help="also send the torque samples (APID 0x031) and the camera video "
+                             "(APID 0x032) to the busOBC through PiDaemon's network process; "
+                             "needs daemond and network running on this Pi")
+    parser.add_argument("--obc-ft-hz", type=float, default=10.0,
+                        help="torque samples per second sent to the OBC (default: %(default)s)")
+    parser.add_argument("--obc-name", default="sys_int_test",
+                        help="name to register with daemond (default: %(default)s)")
     args = parser.parse_args()
 
     out_dir = args.out_dir / f"both_{utc_stamp()}"
@@ -203,6 +212,32 @@ def main() -> int:
                  config["driver_config"]["communication_interface_params"]["baudrate"],
                  config["driver_config"]["communication_interface_params"]["com_port"])
 
+    # Connect to the daemon before touching the hardware, so a missing daemon
+    # fails the run early instead of after the capture.
+    obc = ft_sender = None
+    obc_failed = False
+    if args.send_obc:
+        try:
+            obc = obc_link.ObcLink(args.obc_name)
+            obc.connect()
+        except obc_link.ObcLinkError as e:
+            log.error("%s", e)
+            return 2
+        ft_sender = obc_link.FtSender(obc, args.obc_ft_hz)
+        log.info("Connected to daemond as '%s'; sending torque samples at up to %g Hz and the "
+                 "video to the OBC link", args.obc_name, args.obc_ft_hz)
+
+    def ft_to_obc(met_s, force, torque):
+        """Forward one sample; a daemon failure stops sending but not the capture."""
+        nonlocal obc_failed
+        if obc_failed:
+            return
+        try:
+            ft_sender.on_frame(met_s, force, torque)
+        except (obc_link.ObcLinkError, OSError) as e:
+            obc_failed = True
+            log.error("Lost the daemon connection, no more samples go to the OBC: %s", e)
+
     log.info("Starting sensor ...")
     try:
         driver = start_driver(config_used)
@@ -228,7 +263,8 @@ def main() -> int:
                  "camera finishes.", args.duration)
         sensor_start = time.monotonic()
         stats = log_sensor(driver, args.duration + STARTUP_GRACE_S, csv_path, print_hz=1.0,
-                           stop_when=lambda: proc.poll() is not None, t0=t0, emit=log.info)
+                           stop_when=lambda: proc.poll() is not None, t0=t0, emit=log.info,
+                           on_frame=ft_to_obc if obc is not None else None)
     finally:
         stop_driver(driver)
         if watcher is not None:
@@ -299,6 +335,29 @@ def main() -> int:
     if missing_checksums:
         log.warning("No checksum written for missing stream file(s): %s",
                     ", ".join(missing_checksums))
+
+    if obc is not None:
+        # The checksums above are taken first, so the files sent match them.
+        try:
+            if not obc_failed:
+                ft_sender.flush()
+                log.info("Sent %d torque samples to the OBC link (%d skipped by the %g Hz limit)",
+                         ft_sender.sent, ft_sender.dropped_by_rate, args.obc_ft_hz)
+            video = cam.video_path
+            if video.is_file() and video.stat().st_size > 0:
+                transfer_id = int(time.time()) & 0xFFFFFFFF
+                obc.send_video(video, transfer_id)
+                log.info("Asked the network process to send %s (%d bytes, transfer id %d); about "
+                         "%.0f s on the 115200-baud link", video.name, video.stat().st_size,
+                         transfer_id, obc_link.video_time_estimate_s(video))
+            else:
+                log.warning("No camera video to send to the OBC")
+            if obc.errors:
+                log.warning("The daemon reported send errors (daemon_err_t codes): %s", obc.errors)
+        except (obc_link.ObcLinkError, OSError, ValueError) as e:
+            log.error("Sending to the OBC failed: %s", e)
+        finally:
+            obc.close()
 
     verdict = sensor_ok and cam_ok and rc == 0
     open_reqs = [k for k, v in validate_run.LAST_STATUS.items() if v == "NOT DEMONSTRATED"]
